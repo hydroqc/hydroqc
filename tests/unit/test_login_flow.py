@@ -14,7 +14,7 @@ from hydroqc.error import (
     HydroQcMFAInvalidCodeError,
     HydroQcMFARequiredError,
 )
-from hydroqc.hydro_api.client import MAX_LOGIN_STEPS
+from hydroqc.hydro_api.b2c_steps import MAX_LOGIN_STEPS
 from hydroqc.hydro_api.mfa import MFAKind
 from tests.unit.test_mfa import (
     CALLBACK_CODE,
@@ -333,7 +333,7 @@ async def test_submit_mfa_code_skips_the_phone_page() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_submit_mfa_code_after_a_redirected_code_page() -> None:
+async def test_submit_code_after_redirected_page() -> None:
     """The code page can be reached by a redirect before the same walk happens."""
     transport = build_choice_login(code_location=SELF_ASSERTED_PAGE)
     client = build_client(transport)
@@ -348,7 +348,7 @@ async def test_submit_mfa_code_after_a_redirected_code_page() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_login_without_sending_the_code_walks_the_choice() -> None:
+async def test_login_walks_choice_without_code() -> None:
     """A background login still answers the choice page, silently."""
     transport = build_choice_login()
     client = build_client(transport)

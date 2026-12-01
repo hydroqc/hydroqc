@@ -452,7 +452,7 @@ def test_phone_page_is_not_a_code_page() -> None:
     )
 
 
-def test_a_real_code_field_wins_over_the_method_field() -> None:
+def test_code_field_wins_over_method_field() -> None:
     """A page carrying both the choice and a code input is a code page."""
     page = B2CPage.from_html(CHOICE_AND_CODE_PAGE_HTML)
     assert classify_page(page) is MFAStep.CODE

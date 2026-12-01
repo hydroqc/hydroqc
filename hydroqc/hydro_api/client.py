@@ -28,6 +28,7 @@ from hydroqc.error import (
     HydroQcMFAInvalidCodeError,
     HydroQcMFARequiredError,
 )
+from hydroqc.hydro_api.b2c_steps import advance_login
 from hydroqc.hydro_api.cache import CCached
 from hydroqc.hydro_api.consts import (
     ANNUAL_DATA_URL,
@@ -64,20 +65,14 @@ from hydroqc.hydro_api.consts import (
 from hydroqc.hydro_api.mfa import (
     B2CPage,
     MFAChallenge,
-    MFAKind,
-    MFARequest,
-    MFAStep,
     call_succeeded,
-    classify_page,
     clear_cookies_for_host,
     clear_transaction_cookies,
     completion_request,
     extract_auth_code,
     extract_redirect_error,
     looks_expired,
-    method_choice_request,
     payload_message,
-    phone_skip_request,
     restore_cookies,
     send_code_requests,
     serialize_cookies,
@@ -112,11 +107,6 @@ ResponseCaptureCallback = Callable[[str, str, aiohttp.ClientResponse, bytes], No
 # and the single sign-on state: they are the ones worth persisting to skip a
 # later e-mail verification code.
 B2C_HOST: str = yarl.URL(HOST_LOGIN).host or ""
-
-# Upper bound on the B2C steps walked after the password round trip. The policy
-# inserts optional pages (method choice, phone registration) before the code
-# page, and an unexpected answer must not turn into an endless loop.
-MAX_LOGIN_STEPS = 8
 
 
 class HydroClient:
@@ -638,243 +628,7 @@ class HydroClient:
             self._logger.error("Login error - %s", res_json.get("message", "unknown"))
             return LoginStatus.FAILED
 
-        return await self._advance_login(csrf_token, transid)
-
-    async def _advance_login(
-        self,
-        csrf_token: str,
-        transid: str,
-        *,
-        api: str = "CombinedSigninAndSignup",
-        page: B2CPage | None = None,
-    ) -> LoginStatus:
-        """Ask Azure AD B2C for the next step of the login flow.
-
-        GET https://connexion.solutions.hydroquebec.com/<tenant>/
-        B2C_1A_PRD_signup_signin/api/<api>/confirmed
-        ?rememberMe=false&csrf_token=<csrf>&tx=<transId>&p=<policy>
-
-        A single factor login answers ``302`` with the ``code`` attribute of the
-        callback in the ``Location`` header. A policy asking for a second factor
-        answers ``302`` to one of its pages (or ``200`` with that page): the
-        pages of the branch are walked by :meth:`_open_mfa_challenge` until a
-        one-time code page (reported as :attr:`LoginStatus.MFA_REQUIRED`) or the
-        callback. ``api`` is ``SelfAsserted`` when the call follows one of those
-        pages.
-        """
-        url = (
-            self._auth.auth_url.rsplit("/", 1)[0]
-            + "/api/"
-            + api
-            + "/confirmed?csrf_token="
-            + csrf_token
-            + "&tx="
-            + transid
-            + "&p="
-            + self._auth.policy
-        )
-        if api == "CombinedSigninAndSignup":
-            url += "&rememberMe=false"
-        headers = {
-            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        }
-
-        # The status is not enforced here: depending on its configuration the
-        # policy answers a redirect to the callback, a redirect to a
-        # verification page, or the verification page itself.
-        res = await self.http_request(url, "get", headers=headers, status=None)
-
-        if res.status in {301, 302, 303, 307, 308}:
-            location = res.headers.get("Location", "")
-            if code := extract_auth_code(location):
-                # Extract the code attribute from the location header, which
-                # has the following format:
-                # msauth.com.hydroquebec.infos-pannes://
-                # auth/?state=%257B...&code=(code value)
-                return await self._exchange_code_for_token(code)
-
-            if (challenge := MFAChallenge.from_redirect(location)) is None:
-                self._logger.error(
-                    "Login error: unexpected redirect after the password step "
-                    "(%s). The login flow of Hydro-Quebec may have changed.",
-                    location,
-                )
-                return LoginStatus.FAILED
-            return await self._open_mfa_challenge(challenge)
-
-        page = page or B2CPage.from_html(await res.text())
-        return await self._open_mfa_challenge(page=page, page_url=str(res.url))
-
-    async def _open_mfa_challenge(
-        self,
-        challenge: MFAChallenge | None = None,
-        page: B2CPage | None = None,
-        *,
-        page_url: str | None = None,
-    ) -> LoginStatus:
-        """Walk the B2C step that follows the password, up to the code page.
-
-        The policy now inserts two pages that are not verification-code pages: a
-        second factor *method choice* and, for an account without a registered
-        phone, an *add your mobile* page. Both are answered silently and the
-        flow is followed until a real code page is reached (reported as
-        :attr:`LoginStatus.MFA_REQUIRED`) or the callback hands out its code.
-        """
-        self._login_steps += 1
-        if self._login_steps > MAX_LOGIN_STEPS:
-            self._logger.error(
-                "Login error: the login flow did not settle after %s steps, it "
-                "may loop. The login flow of Hydro-Quebec may have changed.",
-                MAX_LOGIN_STEPS,
-            )
-            return LoginStatus.FAILED
-
-        target = page_url or (challenge.page_url if challenge is not None else "")
-        # A redirect only carries the URL of the page: load it to get its csrf
-        # token, transaction id and exact input names.
-        if page is None and target.startswith("http"):
-            try:
-                res = await self.http_request(
-                    target,
-                    "get",
-                    headers={
-                        "accept": (
-                            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                        )
-                    },
-                    status=None,
-                    allow_redirects=True,
-                )
-            except HydroQcHTTPError:
-                self._logger.debug(
-                    "Could not load the B2C step page %s", target, exc_info=True
-                )
-            else:
-                page = B2CPage.from_html(await res.text())
-                target = str(res.url)
-
-        if page is None or not page.fields:
-            if challenge is not None and challenge.kind is not MFAKind.UNKNOWN:
-                # An older policy redirects straight to a display control page
-                # whose fields cannot be read: answer it as before.
-                return await self._report_mfa_challenge(challenge)
-            # An unexpected step that does not even look like a form: report a
-            # failure instead of asking the user for a code that was never sent.
-            self._logger.error(
-                "Login error: unexpected step after the password step (%s), "
-                "neither an authorization code nor a verification form was "
-                "found. The login flow of Hydro-Quebec may have changed.",
-                target,
-            )
-            return LoginStatus.FAILED
-
-        step = classify_page(page)
-        if step is MFAStep.SMS_CODE:
-            self._logger.error(
-                "Login error: Hydro-Quebec asks for a code sent by text message "
-                "(%s), which is not supported. The login flow of Hydro-Quebec "
-                "may have changed.",
-                target,
-            )
-            return LoginStatus.FAILED
-
-        if step is MFAStep.METHOD_CHOICE:
-            return await self._answer_b2c_step(
-                method_choice_request(target, page),
-                page,
-                "Login step: second factor method choice answered with email",
-            )
-
-        if step is MFAStep.PHONE_REGISTRATION:
-            return await self._answer_b2c_step(
-                phone_skip_request(target, page),
-                page,
-                "Login step: mobile phone registration skipped",
-            )
-
-        if step is MFAStep.CODE:
-            if (
-                code_challenge := MFAChallenge.from_page(
-                    target, page, email=self.username
-                )
-            ) is not None:
-                return await self._report_mfa_challenge(code_challenge)
-
-        self._logger.error(
-            "Login error: unexpected step after the password step (%s). "
-            "The login flow of Hydro-Quebec may have changed.",
-            target,
-        )
-        return LoginStatus.FAILED
-
-    async def _answer_b2c_step(
-        self, request: MFARequest, page: B2CPage, message: str
-    ) -> LoginStatus:
-        """Submit an intermediate B2C page, then ask for the next step."""
-        if not await self._submit_b2c_form(request):
-            self._logger.error(
-                "Login error: Hydro-Quebec refused the %s step (%s). The login "
-                "flow of Hydro-Quebec may have changed.",
-                request.label,
-                request.url,
-            )
-            return LoginStatus.FAILED
-        if page.csrf is None or page.trans_id is None:
-            self._logger.error(
-                "Login error: the %s page did not expose a csrf token or a "
-                "transaction id, cannot continue the login",
-                request.label,
-            )
-            return LoginStatus.FAILED
-        self._logger.info(message)
-        return await self._advance_login(
-            page.csrf, page.trans_id, api=page.api or "SelfAsserted"
-        )
-
-    async def _submit_b2c_form(self, request: MFARequest) -> bool:
-        """Submit a form page of the flow, tolerating an HTML answer.
-
-        ``POST`` bodies of the B2C form endpoints are either a JSON status, an
-        empty body or the next HTML page. Only a non-empty JSON payload that
-        reports a failure is an error.
-        """
-        try:
-            res = await self.http_request(
-                request.url,
-                "post",
-                headers=request.headers,
-                data=request.data,
-                status=None,
-            )
-        except HydroQcHTTPError:
-            self._logger.debug(
-                "Could not submit the B2C step (%s)", request.label, exc_info=True
-            )
-            return False
-
-        payload = await self._json_or_empty(res)
-        if payload and not call_succeeded(payload):
-            self._logger.debug(
-                "B2C step refused (%s): %s",
-                request.label,
-                payload_message(payload) or res.status,
-            )
-            return False
-        return True
-
-    async def _report_mfa_challenge(self, challenge: MFAChallenge) -> LoginStatus:
-        """Record the verification step and ask for a one-time code."""
-        challenge.email = challenge.email or self.username
-        self._mfa_challenge = challenge
-        self._logger.warning(
-            "Login requires an e-mail verification code for %s (%s). The login "
-            "is not complete until the code is submitted.",
-            self.username,
-            challenge.description,
-        )
-        if self._send_mfa_code:
-            await self.request_mfa_code()
-        return LoginStatus.MFA_REQUIRED
+        return await advance_login(self, csrf_token, transid)
 
     async def request_mfa_code(self) -> bool:
         """Ask Hydro-Quebec to e-mail a one-time code.
@@ -1025,8 +779,11 @@ class HydroClient:
                     payload_message(payload) or res.status,
                 )
 
-        status = await self._advance_login(
-            challenge.csrf, challenge.trans_id, api=challenge.api or "SelfAsserted"
+        status = await advance_login(
+            self,
+            challenge.csrf,
+            challenge.trans_id,
+            api=challenge.api or "SelfAsserted",
         )
         if status is LoginStatus.SUCCESS:
             self._mfa_challenge = None
