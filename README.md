@@ -211,6 +211,11 @@ when the step is detected; `request_mfa_code()` sends a new one. The
 verification step expires after a few minutes (3 minutes on the current
 portal): `HydroQcMFAExpiredError` means the login has to be restarted.
 
+The newer policy first asks *how* to receive the code: the library always
+answers **e-mail** (a text message step is reported as a failure). An account
+without a registered phone then gets an "add your mobile" page, which is
+skipped automatically: the login never asks for a phone number.
+
 A silent background login cannot ask for a code and raises
 `HydroQcMFARequiredError` instead of failing quietly.
 

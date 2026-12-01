@@ -4,6 +4,15 @@ Hydro-Québec protects its customer portal with an Azure AD B2C user flow. The
 flow historically stopped after the password round trip, but the policy now
 branches to a second step asking for a one-time code sent by e-mail.
 
+Two pages that are *not* verification-code pages sit on that branch: a
+**method choice** page (``mfaMethod``: e-mail or text message) and, for an
+account without a registered phone, an **add your mobile** page
+(``phoneCountryCode``, ``phoneNumberInput``, ``smsSendAction``). Both are plain
+``SelfAsserted`` forms: the browser resubmits every prefilled field with the
+answer and ``request_type=RESPONSE``, then follows the ``confirmed`` URL. The
+client answers them silently and keeps walking until it reaches a real code
+page or the callback.
+
 Nothing here hardcodes the technical profiles used by Hydro-Québec: B2C pages
 embed their own configuration (``SETTINGS`` and ``SA_FIELDS`` JSON blobs), so
 the API segment, the transaction id and the real input field names are read
@@ -38,6 +47,24 @@ import yarl
 CODE_FIELD_HINTS = ("verificationcode", "verification_code", "otp", "passcode", "code")
 EMAIL_FIELD_HINTS = ("email", "courriel", "strongauthenticationemailaddress", "mail")
 
+# Field id fragments of the two auxiliary pages the policy may insert in the
+# flow: the second factor method choice and the mobile phone registration.
+METHOD_FIELD_HINTS = ("mfamethod",)
+PHONE_FIELD_HINTS = ("phonenumberinput", "phonecountrycode")
+
+# Field ids that belong to those auxiliary pages. They are never the one-time
+# code input, even when their name contains a code hint: ``phoneCountryCode``
+# otherwise made the add-phone page look like a code page.
+AUXILIARY_FIELD_IDS = frozenset(
+    {"mfamethod", "phonecountrycode", "phonenumberinput", "smssendaction"}
+)
+
+# Exact field ids of the SMS verification control. A page exposing one is a
+# text message step: this client answers e-mail only and fails on it.
+SMS_CODE_FIELD_IDS = frozenset(
+    {"smsverificationcode", "smsverifyaction", "smsverifyexistingaction"}
+)
+
 # Name fragments of the B2C cookies that carry the single sign-on / trusted
 # device state: they let a later login skip the e-mail code and must survive a
 # fresh interactive login.
@@ -63,12 +90,35 @@ EXPIRED_MESSAGE_MARKERS = (
 # Name of the B2C action that ends a form based verification page.
 RESPONSE_REQUEST = "RESPONSE"
 
+# Values of the phone registration page "later" action. Azure AD B2C ignores
+# the number when the action is ``skip``: the placeholder is what Hydro-Quebec's
+# own page script sends, so the same payload is replayed here.
+PHONE_PLACEHOLDER = "0000000000"
+SKIP_ACTION = "skip"
+
 
 class MFAKind(StrEnum):
     """Kind of Azure AD B2C step detected after the password round trip."""
 
     DISPLAY_CONTROL = "display_control"
     SELF_ASSERTED = "self_asserted"
+    UNKNOWN = "unknown"
+
+
+class MFAMethod(StrEnum):
+    """Second factor a B2C method choice page can be answered with."""
+
+    EMAIL = "email"
+    SMS = "sms"
+
+
+class MFAStep(StrEnum):
+    """Step of the login flow a B2C page represents."""
+
+    CODE = "code"
+    METHOD_CHOICE = "method_choice"
+    PHONE_REGISTRATION = "phone_registration"
+    SMS_CODE = "sms_code"
     UNKNOWN = "unknown"
 
 
@@ -147,6 +197,7 @@ class B2CPage:
     fields: dict[str, str] = field(default_factory=dict)
     prefill: dict[str, str] = field(default_factory=dict)
     controls: list[B2CControl] = field(default_factory=list)
+    options: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def from_html(cls, html: str) -> "B2CPage":
@@ -156,6 +207,7 @@ class B2CPage:
         fields: dict[str, str] = {}
         prefill: dict[str, str] = {}
         controls: list[B2CControl] = []
+        options: dict[str, list[str]] = {}
 
         attribute_fields = sa_fields.get("AttributeFields")
         if isinstance(attribute_fields, list):
@@ -163,19 +215,44 @@ class B2CPage:
                 if not isinstance(entry, dict):
                     continue
                 if (
-                    control := cls._read_attribute_field(entry, fields, prefill)
+                    control := cls._read_attribute_field(
+                        entry, fields, prefill, options
+                    )
                 ) is not None:
                     controls.append(control)
 
-        return cls(settings=settings, fields=fields, prefill=prefill, controls=controls)
+        return cls(
+            settings=settings,
+            fields=fields,
+            prefill=prefill,
+            controls=controls,
+            options=options,
+        )
 
     @staticmethod
+    def _read_options(entry: dict[str, Any]) -> list[str]:
+        """Return the non-empty ``VAL`` values of an ``OPTIONS`` list."""
+        raw_options = entry.get("OPTIONS")
+        if not isinstance(raw_options, list):
+            return []
+        values: list[str] = []
+        for option in raw_options:
+            if not isinstance(option, dict):
+                continue
+            value = option.get("VAL")
+            if isinstance(value, str) and value:
+                values.append(value)
+        return values
+
+    @classmethod
     def _read_attribute_field(
+        cls,
         entry: dict[str, Any],
         fields: dict[str, str],
         prefill: dict[str, str],
+        options: dict[str, list[str]],
     ) -> B2CControl | None:
-        """Record one ``SA_FIELDS`` entry, and its control when it is one."""
+        """Record one ``SA_FIELDS`` entry, its options, and its control."""
         field_id = entry.get("ID")
         if not isinstance(field_id, str) or not field_id:
             return None
@@ -185,6 +262,8 @@ class B2CPage:
         value = entry.get("PRE")
         if isinstance(value, str) and value:
             prefill[field_id] = value
+        if values := cls._read_options(entry):
+            options[field_id] = values
 
         is_control = (
             input_type == "VerificationControl"
@@ -253,18 +332,22 @@ class B2CPage:
         """Return the first display control of the page, if any."""
         return self.controls[0] if self.controls else None
 
-    def field_id(self, hints: Iterable[str]) -> str | None:
+    def field_id(self, hints: Iterable[str], exclude: Iterable[str] = ()) -> str | None:
         """Return the first field id matching one of ``hints``.
 
         Exact matches win over partial matches, so a page exposing both
         ``email`` and ``verificationCode`` reports the expected fields. Display
         control containers are skipped: their id (``readOnlyEmailVerification
-        Control``) must not shadow the nested ``readOnlyEmail`` field.
+        Control``) must not shadow the nested ``readOnlyEmail`` field. The
+        ``exclude`` ids are ignored, which keeps auxiliary fields such as
+        ``phoneCountryCode`` from matching a code hint.
         """
+        excluded = {field_id.lower() for field_id in exclude}
         lowered = {
             field_id.lower(): field_id
             for field_id, input_type in self.fields.items()
             if input_type not in ("VerificationControl", "DisplayControl")
+            and field_id.lower() not in excluded
         }
         for hint in hints:
             if hint in lowered:
@@ -275,6 +358,13 @@ class B2CPage:
                     return field_id
         return None
 
+    def first_option(self, field_id: str) -> str | None:
+        """Return the first value offered by the options of ``field_id``."""
+        for known, values in self.options.items():
+            if known.lower() == field_id.lower():
+                return values[0] if values else None
+        return None
+
 
 def _api_root(page_url: str) -> str:
     """Return the ``scheme://host/{tenant}/{policy}`` root of a B2C URL."""
@@ -283,6 +373,49 @@ def _api_root(page_url: str) -> str:
     if len(parts) > 2:
         parts = parts[:2]
     return str(parsed.with_path("/" + "/".join(parts)).with_query(None))
+
+
+def _b2c_query(trans_id: str | None, policy: str | None, **extra: str | None) -> str:
+    """Build the query string of a B2C endpoint call."""
+    parts = [f"{key}={value}" for key, value in extra.items() if value]
+    if trans_id:
+        parts.append(f"tx={trans_id}")
+    if policy:
+        parts.append(f"p={policy}")
+    return "?" + "&".join(parts) if parts else ""
+
+
+def _form_url(page_url: str, page: B2CPage) -> str:
+    """Return the form POST URL that answers ``page``.
+
+    The browser submits every ``SelfAsserted`` page to
+    ``{api_root}/{api}?tx=..&p=..``; the transaction id and the policy are read
+    from the page, the URL query being the fallback for a redirect.
+    """
+    query = yarl.URL(page_url).query if page_url.startswith("http") else {}
+    trans_id = page.trans_id or query.get("tx")
+    policy = page.policy or query.get("p")
+    root = _api_root(page_url)
+    return f"{root}/{page.api or 'SelfAsserted'}{_b2c_query(trans_id, policy)}"
+
+
+def classify_page(page: B2CPage) -> MFAStep:
+    """Tell which step of the login flow ``page`` represents.
+
+    The one-time code detection comes first, but only once the auxiliary
+    fields are excluded: ``phoneCountryCode`` contains a code hint and used to
+    make the add-phone page look like a verification code page.
+    """
+    ids = {field_id.lower() for field_id in page.fields}
+    if ids & SMS_CODE_FIELD_IDS:
+        return MFAStep.SMS_CODE
+    if page.field_id(CODE_FIELD_HINTS, exclude=AUXILIARY_FIELD_IDS) is not None:
+        return MFAStep.CODE
+    if any(hint in ids for hint in METHOD_FIELD_HINTS):
+        return MFAStep.METHOD_CHOICE
+    if any(hint in ids for hint in PHONE_FIELD_HINTS):
+        return MFAStep.PHONE_REGISTRATION
+    return MFAStep.UNKNOWN
 
 
 def is_hydro_host(location: str) -> bool:
@@ -361,10 +494,15 @@ class MFAChallenge:
     ) -> "MFAChallenge | None":
         """Build a challenge from a B2C page that asks for a code.
 
-        Returns ``None`` when the page does not expose a one-time code input,
-        which means it is not an MFA step.
+        Returns ``None`` when the page is not a one-time code page, which means
+        it is not an MFA step this client answers directly (method choice and
+        phone registration pages are walked by the client).
         """
-        if (code_field := page.field_id(CODE_FIELD_HINTS)) is None:
+        if classify_page(page) is not MFAStep.CODE:
+            return None
+        if (
+            code_field := page.field_id(CODE_FIELD_HINTS, exclude=AUXILIARY_FIELD_IDS)
+        ) is None:
             return None
 
         api = (page.api or "").lower()
@@ -435,17 +573,13 @@ class MFAChallenge:
             csrf=page.csrf or self.csrf,
             email=self.email,
             email_field=page.field_id(EMAIL_FIELD_HINTS) or self.email_field,
-            code_field=page.field_id(CODE_FIELD_HINTS) or self.code_field,
+            code_field=page.field_id(CODE_FIELD_HINTS, exclude=AUXILIARY_FIELD_IDS)
+            or self.code_field,
         )
 
     def _query(self, **extra: str | None) -> str:
         """Build the query string of a B2C call."""
-        parts = [f"{key}={value}" for key, value in extra.items() if value]
-        if self.trans_id:
-            parts.append(f"tx={self.trans_id}")
-        if self.policy:
-            parts.append(f"p={self.policy}")
-        return "?" + "&".join(parts) if parts else ""
+        return _b2c_query(self.trans_id, self.policy, **extra)
 
     def _endpoint(self, action: str) -> str:
         """Return the display control URL for ``action`` (SendCode, ...)."""
@@ -627,6 +761,63 @@ def completion_request(challenge: MFAChallenge, code: str) -> MFARequest:
         url=challenge.submit_url,
         data=_form_body(payload),
         headers=_form_headers(challenge.csrf),
+    )
+
+
+def _prefill_payload(page: B2CPage) -> dict[str, str]:
+    """Return the non-control fields the browser resubmits with a form."""
+    return {
+        field_id: value
+        for field_id, value in page.prefill.items()
+        if value
+        and page.fields.get(field_id) not in ("VerificationControl", "DisplayControl")
+    }
+
+
+def method_choice_request(
+    page_url: str, page: B2CPage, method: MFAMethod = MFAMethod.EMAIL
+) -> MFARequest:
+    """Return the form POST that answers the second factor method choice.
+
+    The page asks how the code should be delivered. The browser resubmits every
+    prefilled field of the form with the chosen ``mfaMethod`` and
+    ``request_type=RESPONSE``. The code itself is *not* sent by this call: the
+    next page is the usual verification control page.
+    """
+    field_id = page.field_id(METHOD_FIELD_HINTS) or "mfaMethod"
+    payload = _prefill_payload(page)
+    payload[field_id] = str(method)
+    payload["request_type"] = RESPONSE_REQUEST
+    return MFARequest(
+        label=f"method choice ({method})",
+        url=_form_url(page_url, page),
+        data=_form_body(payload),
+        headers=_form_headers(page.csrf),
+    )
+
+
+def phone_skip_request(page_url: str, page: B2CPage) -> MFARequest:
+    """Return the form POST that skips the phone registration page.
+
+    B2C ignores the values of that page when the action is ``skip``, but the
+    browser still posts the country, a placeholder number (Hydro-Québec's own
+    script sends ``0000000000``) and ``smsSendAction=skip``.
+    """
+    country_field = page.field_id(("phonecountrycode",)) or "phoneCountryCode"
+    number_field = page.field_id(("phonenumberinput",)) or "phoneNumberInput"
+    action_field = page.field_id(("smssendaction",)) or "smsSendAction"
+    payload = {
+        country_field: page.first_option(country_field)
+        or page.prefill.get(country_field, ""),
+        number_field: PHONE_PLACEHOLDER,
+        action_field: SKIP_ACTION,
+        "request_type": RESPONSE_REQUEST,
+    }
+    return MFARequest(
+        label="phone registration skip",
+        url=_form_url(page_url, page),
+        data=_form_body(payload),
+        headers=_form_headers(page.csrf),
     )
 
 
