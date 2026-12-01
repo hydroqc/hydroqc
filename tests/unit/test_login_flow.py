@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -22,6 +23,7 @@ from tests.unit.test_mfa import (
     METHOD_CHOICE_PAGE_HTML,
     MFA_PAGE_HTML,
     SELF_ASSERTED_CONFIRMED_URL,
+    SELF_ASSERTED_URL,
     SEND_CODE_URL,
     SMS_PAGE_HTML,
     VERIFY_CODE_URL,
@@ -35,6 +37,32 @@ from tests.unit.test_mfa import (
 
 MFA_PAGE = b2c_url(f"{COMBINED_CONFIRMED_URL}?tx=tx-1&p=B2C_1A_PRD_signup_signin")
 SELF_ASSERTED_PAGE = b2c_url("SelfAsserted?tx=tx-1&p=B2C_1A_PRD_signup_signin")
+DISPLAY_CONTROL_PAGE = b2c_url("DisplayControl?tx=tx-1&p=B2C_1A_PRD_signup_signin")
+
+# An older policy redirects to a display control page whose ``SA_FIELDS`` cannot
+# be read: only the settings are usable.
+SETTINGS_ONLY_PAGE_HTML = """
+<script>
+SETTINGS = {"api":"SelfAsserted","csrf":"legacy-csrf","transId":"tx-1",
+"hosts":{"tenant":"/32bf9b91-0a36-4385-b231-d9a8fa3b05ab/B2C_1A_PRD_signup_signin",
+"policy":"B2C_1A_PRD_signup_signin"},"config":{}};
+</script>
+"""
+
+# A page with readable fields, but none of them belongs to a known step.
+UNKNOWN_STEP_PAGE_HTML = """
+<script>
+SETTINGS = {"api":"SelfAsserted","csrf":"other-csrf","transId":"tx-1",
+"hosts":{"tenant":"/32bf9b91-0a36-4385-b231-d9a8fa3b05ab/B2C_1A_PRD_signup_signin",
+"policy":"B2C_1A_PRD_signup_signin"},"config":{}};
+SA_FIELDS = {"AttributeFields":[{"ID":"givenName","UX_INPUT_TYPE":"TextBox"}]};
+</script>
+"""
+
+
+def _fail(_kwargs: dict[str, Any]) -> FakeResponse:
+    """Answer a scripted call with an HTTP error."""
+    raise HydroQcHTTPError("boom", 500)
 
 
 @pytest.mark.asyncio(loop_scope="module")
@@ -250,6 +278,197 @@ async def test_login_unknown_page_fails_cleanly() -> None:
     client = build_client(transport)
 
     assert await client.login() is LoginStatus.FAILED
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_unreadable_step_page_asks_for_code() -> None:
+    """A step page that cannot be fetched is answered from the redirect."""
+    transport = build_plain_login()
+    transport.routes[2] = (
+        "get",
+        COMBINED_CONFIRMED_URL,
+        FakeResponse(status=302, headers={"Location": SELF_ASSERTED_PAGE}),
+    )
+    transport.add("get", SELF_ASSERTED_URL, _fail)
+    transport.add(
+        "post",
+        "api/DisplayControl/SendCode",
+        FakeResponse(text='{"status":"200"}'),
+    )
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.MFA_REQUIRED
+    assert client.mfa_required is True
+    challenge = client._mfa_challenge
+    assert challenge is not None
+    assert challenge.kind is MFAKind.SELF_ASSERTED
+    assert challenge.control_id is None
+    # The challenge comes from the redirect alone, and the code is requested
+    # against the address the login used.
+    send_calls = [
+        call
+        for call in transport.calls
+        if call[0] == "post" and "api/DisplayControl/SendCode" in call[1]
+    ]
+    assert len(send_calls) == 1
+    assert json.loads(send_calls[0][2]["data"]) == {"email": "me@example.com"}
+    assert not transport.called(VERIFY_CODE_URL)
+    assert not transport.called("oauth2/v2.0/token")
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_legacy_redirect_page_asks_for_code() -> None:
+    """A display-control page without readable fields still asks a code."""
+    transport = build_plain_login()
+    transport.routes[2] = (
+        "get",
+        COMBINED_CONFIRMED_URL,
+        FakeResponse(status=302, headers={"Location": DISPLAY_CONTROL_PAGE}),
+    )
+    transport.add(
+        "get", "DisplayControl?tx=", FakeResponse(text=SETTINGS_ONLY_PAGE_HTML)
+    )
+    transport.add(
+        "post",
+        "api/DisplayControl/SendCode",
+        FakeResponse(text='{"status":"200"}'),
+    )
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.MFA_REQUIRED
+    assert client.mfa_required is True
+    challenge = client._mfa_challenge
+    assert challenge is not None
+    assert challenge.kind is MFAKind.DISPLAY_CONTROL
+    assert challenge.page_url == DISPLAY_CONTROL_PAGE
+    assert challenge.control_id is None
+    assert transport.called("api/DisplayControl/SendCode")
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_unexpected_step_page_fails() -> None:
+    """A parsed page that matches no known step fails without a code request."""
+    transport = build_plain_login()
+    transport.routes[2] = (
+        "get",
+        COMBINED_CONFIRMED_URL,
+        FakeResponse(text=UNKNOWN_STEP_PAGE_HTML),
+    )
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.FAILED
+    assert client.mfa_required is False
+    assert not transport.called(SEND_CODE_URL)
+    assert not transport.called("DisplayControl/SendCode")
+    # Only the password was posted: the unexpected page was not answered.
+    assert len(transport.posts(SELF_ASSERTED_URL)) == 1
+    assert not transport.called("oauth2/v2.0/token")
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_choice_refusal_fails() -> None:
+    """A refused method choice stops the login before the code page."""
+    transport = build_plain_login()
+    transport.routes[1] = (
+        "post",
+        SELF_ASSERTED_URL,
+        [FakeResponse(text='{"status":"200"}'), FakeResponse(text='{"status":"400"}')],
+    )
+    transport.routes[2] = (
+        "get",
+        COMBINED_CONFIRMED_URL,
+        FakeResponse(text=METHOD_CHOICE_PAGE_HTML),
+    )
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.FAILED
+    assert client.mfa_required is False
+    assert len(transport.posts(SELF_ASSERTED_URL)) == 2
+    assert not transport.called(SEND_CODE_URL)
+    # A refusal is not followed by the confirmed call of the next step.
+    assert (
+        len(
+            [
+                call
+                for call in transport.calls
+                if call[0] == "get" and COMBINED_CONFIRMED_URL in call[1]
+            ]
+        )
+        == 1
+    )
+    assert not transport.called("oauth2/v2.0/token")
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_choice_without_csrf_fails() -> None:
+    """A choice page without csrf or transaction id cannot be continued."""
+    page_html = METHOD_CHOICE_PAGE_HTML.replace('"csrf":"choice-csrf",', "")
+    transport = build_plain_login()
+    transport.routes[2] = (
+        "get",
+        COMBINED_CONFIRMED_URL,
+        FakeResponse(text=page_html),
+    )
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.FAILED
+    assert client.mfa_required is False
+    bodies = transport.posts(SELF_ASSERTED_URL)
+    # The answer was still submitted, then the missing state stopped the walk.
+    assert len(bodies) == 2
+    assert bodies[1]["mfaMethod"] == ["email"]
+    assert (
+        len(
+            [
+                call
+                for call in transport.calls
+                if call[0] == "get" and COMBINED_CONFIRMED_URL in call[1]
+            ]
+        )
+        == 1
+    )
+    assert not transport.called(SEND_CODE_URL)
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_choice_submission_error_fails() -> None:
+    """An HTTP error while answering the choice page fails the login."""
+    answers = 0
+
+    def answer_then_fail(_kwargs: dict[str, Any]) -> FakeResponse:
+        """Answer the password POST, then fail the choice POST."""
+        nonlocal answers
+        answers += 1
+        if answers == 1:
+            return FakeResponse(text='{"status":"200"}')
+        raise HydroQcHTTPError("boom", 500)
+
+    transport = build_plain_login()
+    transport.routes[1] = ("post", SELF_ASSERTED_URL, answer_then_fail)
+    transport.routes[2] = (
+        "get",
+        COMBINED_CONFIRMED_URL,
+        FakeResponse(text=METHOD_CHOICE_PAGE_HTML),
+    )
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.FAILED
+    assert client.mfa_required is False
+    assert len(transport.posts(SELF_ASSERTED_URL)) == 2
+    assert not transport.called(SEND_CODE_URL)
+    assert not transport.called("oauth2/v2.0/token")
 
     await client.close_session()
 

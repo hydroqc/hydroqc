@@ -452,6 +452,21 @@ def test_phone_page_is_not_a_code_page() -> None:
     )
 
 
+def test_options_parse_and_resolve() -> None:
+    """Options keep their values, skip malformed entries, and resolve first."""
+    html = ADD_PHONE_PAGE_HTML.replace(
+        '{"VAL":"US","TXT":"Etats-Unis (+1)"}',
+        '"garbage", {"TXT":"Etats-Unis (+1)"}',
+    )
+    page = B2CPage.from_html(html)
+    assert page.options["phoneCountryCode"] == ["CA"]
+    assert page.options["smsSendAction"] == ["send", "skip"]
+    assert page.first_option("phoneCountryCode") == "CA"
+    assert page.first_option("smsSendAction") == "send"
+    # An unknown field has no option at all.
+    assert page.first_option("mfaMethod") is None
+
+
 def test_code_field_wins_over_method_field() -> None:
     """A page carrying both the choice and a code input is a code page."""
     page = B2CPage.from_html(CHOICE_AND_CODE_PAGE_HTML)
