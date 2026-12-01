@@ -14,16 +14,20 @@ from hydroqc.error import (
     HydroQcMFAInvalidCodeError,
     HydroQcMFARequiredError,
 )
+from hydroqc.hydro_api.client import MAX_LOGIN_STEPS
 from hydroqc.hydro_api.mfa import MFAKind
 from tests.unit.test_mfa import (
     CALLBACK_CODE,
     COMBINED_CONFIRMED_URL,
+    METHOD_CHOICE_PAGE_HTML,
     MFA_PAGE_HTML,
     SELF_ASSERTED_CONFIRMED_URL,
     SEND_CODE_URL,
+    SMS_PAGE_HTML,
     VERIFY_CODE_URL,
     FakeResponse,
     b2c_url,
+    build_choice_login,
     build_client,
     build_mfa_login,
     build_plain_login,
@@ -96,6 +100,86 @@ async def test_login_reports_mfa_from_a_redirect() -> None:
     assert await client.login() is LoginStatus.MFA_REQUIRED
     assert client._mfa_challenge is not None
     assert client._mfa_challenge.control_id == "readOnlyEmailVerificationControl"
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_login_walks_the_method_choice_page() -> None:
+    """The method choice is answered with e-mail before the code page is shown."""
+    transport = build_choice_login()
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.MFA_REQUIRED
+    assert client.mfa_required is True
+    challenge = client._mfa_challenge
+    assert challenge is not None
+    assert challenge.code_field == "VerificationCode"
+    assert challenge.email_field == "readOnlyEmail"
+
+    bodies = transport.posts("/SelfAsserted?tx=")
+    assert bodies[1] == {
+        "readOnlyEmail": ["me@example.com"],
+        "strongAuthenticationPhoneNumber": ["+1 514 555 0100"],
+        "mfaMethod": ["email"],
+        "request_type": ["RESPONSE"],
+    }
+    form_calls = [
+        call
+        for call in transport.calls
+        if call[0] == "post" and "/SelfAsserted?tx=" in call[1]
+    ]
+    assert form_calls[1][1] == SELF_ASSERTED_PAGE
+    assert form_calls[1][2]["headers"]["x-csrf-token"] == "choice-csrf"
+    assert form_calls[1][2]["headers"]["content-type"].startswith(
+        "application/x-www-form-urlencoded"
+    )
+    # The code is still requested by the display control, with the page's own
+    # read-only address, and the choice call did not send a code.
+    assert transport.called(SEND_CODE_URL)
+    assert transport.sent(SEND_CODE_URL) == {"readOnlyEmail": ["me@example.com"]}
+    assert "VerificationCode" not in bodies[1]
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_login_stops_on_an_sms_code_page() -> None:
+    """A text message code page is an unexpected step, not an e-mail code step."""
+    transport = build_plain_login()
+    transport.routes[2] = (
+        "get",
+        COMBINED_CONFIRMED_URL,
+        FakeResponse(text=SMS_PAGE_HTML),
+    )
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.FAILED
+    assert client.mfa_required is False
+    assert not transport.called(SEND_CODE_URL)
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_a_looping_choice_page_is_bounded() -> None:
+    """A flow that keeps returning the choice page fails instead of looping."""
+    transport = build_plain_login()
+    transport.routes[2] = (
+        "get",
+        COMBINED_CONFIRMED_URL,
+        FakeResponse(text=METHOD_CHOICE_PAGE_HTML),
+    )
+    transport.add(
+        "get",
+        SELF_ASSERTED_CONFIRMED_URL,
+        FakeResponse(text=METHOD_CHOICE_PAGE_HTML),
+    )
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.FAILED
+    # One POST for the password, then at most MAX_LOGIN_STEPS choice answers.
+    assert len(transport.posts("/SelfAsserted?tx=")) == MAX_LOGIN_STEPS + 1
 
     await client.close_session()
 
@@ -208,6 +292,73 @@ async def test_submit_mfa_code_completes_the_login() -> None:
     }
     assert transport.called(SELF_ASSERTED_CONFIRMED_URL)
     assert transport.called("oauth2/v2.0/token")
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_submit_mfa_code_skips_the_phone_page() -> None:
+    """After the code, the add-phone page is skipped and the tokens follow."""
+    transport = build_choice_login()
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.MFA_REQUIRED
+    assert await client.submit_mfa_code("123456") is LoginStatus.SUCCESS
+    assert client.access_token == "access-1"
+    assert client.refresh_token == "refresh-1"
+    assert client.mfa_required is False
+
+    bodies = transport.posts("/SelfAsserted?tx=")
+    assert bodies[2] == {
+        "readOnlyEmail": ["me@example.com"],
+        "VerificationCode": ["123456"],
+        "request_type": ["RESPONSE"],
+    }
+    assert bodies[-1] == {
+        "phoneCountryCode": ["CA"],
+        "phoneNumberInput": ["0000000000"],
+        "smsSendAction": ["skip"],
+        "request_type": ["RESPONSE"],
+    }
+    form_calls = [
+        call
+        for call in transport.calls
+        if call[0] == "post" and "/SelfAsserted?tx=" in call[1]
+    ]
+    assert form_calls[-1][1] == SELF_ASSERTED_PAGE
+    assert form_calls[-1][2]["headers"]["x-csrf-token"] == "phone-csrf"
+    assert transport.called("oauth2/v2.0/token")
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_submit_mfa_code_after_a_redirected_code_page() -> None:
+    """The code page can be reached by a redirect before the same walk happens."""
+    transport = build_choice_login(code_location=SELF_ASSERTED_PAGE)
+    client = build_client(transport)
+
+    assert await client.login() is LoginStatus.MFA_REQUIRED
+    assert await client.submit_mfa_code("123456") is LoginStatus.SUCCESS
+    assert client.access_token == "access-1"
+    assert transport.posts("/SelfAsserted?tx=")[-1]["smsSendAction"] == ["skip"]
+    assert transport.called("oauth2/v2.0/token")
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_login_without_sending_the_code_walks_the_choice() -> None:
+    """A background login still answers the choice page, silently."""
+    transport = build_choice_login()
+    client = build_client(transport)
+
+    assert await client.login(send_mfa_code=False) is LoginStatus.MFA_REQUIRED
+    assert transport.posts("/SelfAsserted?tx=")[1]["mfaMethod"] == ["email"]
+    assert not transport.called(SEND_CODE_URL)
+
+    assert await client.submit_mfa_code("123456") is LoginStatus.SUCCESS
+    assert client.mfa_required is False
 
     await client.close_session()
 

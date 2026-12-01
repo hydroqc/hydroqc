@@ -15,12 +15,19 @@ import yarl
 from hydroqc.consts import LoginStatus
 from hydroqc.hydro_api.client import HydroClient
 from hydroqc.hydro_api.mfa import (
+    AUXILIARY_FIELD_IDS,
+    CODE_FIELD_HINTS,
     B2CPage,
     MFAChallenge,
+    MFAMethod,
     MFAKind,
+    MFAStep,
     call_succeeded,
+    classify_page,
     clear_transaction_cookies,
     looks_expired,
+    method_choice_request,
+    phone_skip_request,
     restore_cookies,
     send_code_requests,
     serialize_cookies,
@@ -62,6 +69,76 @@ CALLBACK_CODE = (
     "msauth.com.hydroquebec.infos-pannes://auth/"
     "?state=%257B%2522redirectUrl%2522%253A%2522CONSO%2522%257D&code=AUTH-CODE"
 )
+
+# Second factor method choice, inserted between the password and the code page.
+METHOD_CHOICE_PAGE_HTML = """
+<script>
+SETTINGS = {"api":"SelfAsserted","csrf":"choice-csrf","transId":"tx-1",
+"hosts":{"tenant":"/32bf9b91-0a36-4385-b231-d9a8fa3b05ab/B2C_1A_PRD_signup_signin",
+"policy":"B2C_1A_PRD_signup_signin"},"config":{}};
+SA_FIELDS = {"AttributeFields":[
+{"ID":"readOnlyEmail","UX_INPUT_TYPE":"Readonly","USER_INPUT_TYPE":"Readonly",
+"PRE":"me@example.com","IS_RDO":true},
+{"ID":"strongAuthenticationPhoneNumber","UX_INPUT_TYPE":"Readonly",
+"USER_INPUT_TYPE":"Readonly","PRE":"+1 514 555 0100","IS_RDO":true},
+{"ID":"mfaMethod","UX_INPUT_TYPE":"RadioSingleSelect","USER_INPUT_TYPE":"Radio",
+"OPTIONS":[{"VAL":"email","TXT":"Courriel"},{"VAL":"sms","TXT":"Message texte"}]}
+]};
+</script>
+"""
+
+# "Add your mobile" page, inserted once the e-mail code is accepted.
+ADD_PHONE_PAGE_HTML = """
+<script>
+SETTINGS = {"api":"SelfAsserted","csrf":"phone-csrf","transId":"tx-1",
+"hosts":{"tenant":"/32bf9b91-0a36-4385-b231-d9a8fa3b05ab/B2C_1A_PRD_signup_signin",
+"policy":"B2C_1A_PRD_signup_signin"},"config":{}};
+SA_FIELDS = {"AttributeFields":[
+{"ID":"phoneCountryCode","UX_INPUT_TYPE":"DropdownSingleSelect",
+"USER_INPUT_TYPE":"DropdownSingleSelect",
+"OPTIONS":[{"VAL":"CA","TXT":"Canada (+1)"},{"VAL":"US","TXT":"Etats-Unis (+1)"}]},
+{"ID":"phoneNumberInput","UX_INPUT_TYPE":"PhoneNumber","USER_INPUT_TYPE":"TextBox"},
+{"ID":"smsSendAction","UX_INPUT_TYPE":"RadioSingleSelect","USER_INPUT_TYPE":"Radio",
+"OPTIONS":[{"VAL":"send","TXT":"Envoyer"},{"VAL":"skip","TXT":"Plus tard"}]}
+]};
+</script>
+"""
+
+# A page exposing both the method choice and a real code input.
+CHOICE_AND_CODE_PAGE_HTML = """
+<script>
+SETTINGS = {"api":"SelfAsserted","csrf":"mfa-csrf","transId":"tx-1",
+"hosts":{"tenant":"/32bf9b91-0a36-4385-b231-d9a8fa3b05ab/B2C_1A_PRD_signup_signin",
+"policy":"B2C_1A_PRD_signup_signin"},"config":{}};
+SA_FIELDS = {"AttributeFields":[
+{"ID":"mfaMethod","UX_INPUT_TYPE":"RadioSingleSelect","USER_INPUT_TYPE":"Radio",
+"OPTIONS":[{"VAL":"email","TXT":"Courriel"}]},
+{"UX_INPUT_TYPE":"VerificationControl","USER_INPUT_TYPE":"DisplayControl",
+"ID":"readOnlyEmailVerificationControl",
+"INPUT_FIELDS":{"VerifyCode":["readOnlyEmail","VerificationCode"],
+"SendCode":["readOnlyEmail"]},
+"DISPLAY_FIELDS":[
+{"UX_INPUT_TYPE":"Readonly","USER_INPUT_TYPE":"Readonly","CONTROL_CLAIM":"readOnlyEmail",
+"ID":"readOnlyEmail","PRE":"me@example.com","IS_RDO":true},
+{"UX_INPUT_TYPE":"TextBox","USER_INPUT_TYPE":"TextBox","CONTROL_CLAIM":"VerificationCode",
+"ID":"VerificationCode","PRE":""}
+]}]};
+</script>
+"""
+
+# Text message verification: not supported, must be reported as unexpected.
+SMS_PAGE_HTML = """
+<script>
+SETTINGS = {"api":"SelfAsserted","csrf":"sms-csrf","transId":"tx-1",
+"hosts":{"tenant":"/32bf9b91-0a36-4385-b231-d9a8fa3b05ab/B2C_1A_PRD_signup_signin",
+"policy":"B2C_1A_PRD_signup_signin"},"config":{}};
+SA_FIELDS = {"AttributeFields":[
+{"ID":"smsVerificationCode","UX_INPUT_TYPE":"TextBox","USER_INPUT_TYPE":"TextBox"},
+{"ID":"smsSendAction","UX_INPUT_TYPE":"RadioSingleSelect","USER_INPUT_TYPE":"Radio",
+"OPTIONS":[{"VAL":"send","TXT":"Envoyer"}]}
+]};
+</script>
+"""
 
 AUTHORIZE_URL = "oauth2/v2.0/authorize"
 COMBINED_CONFIRMED_URL = "api/CombinedSigninAndSignup/confirmed"
@@ -124,6 +201,10 @@ class ScriptedTransport:
                     return reply(kwargs)  # type: ignore[no-any-return]
                 if isinstance(reply, list):
                     # A list of answers consumed in order for repeated calls.
+                    if not reply:
+                        raise AssertionError(
+                            f"no more scripted answers for {method} {url}"
+                        )
                     route_reply = reply.pop(0)
                     self.routes[index] = (route_method, url_part, reply)
                     response = cast(FakeResponse, route_reply)
@@ -145,6 +226,14 @@ class ScriptedTransport:
             if url_part in url:
                 return parse_qs(str(kwargs.get("data") or ""))
         raise AssertionError(f"no call matched {url_part}")
+
+    def posts(self, url_part: str) -> list[dict[str, list[str]]]:
+        """Return the decoded form bodies of every POST to ``url_part``."""
+        return [
+            parse_qs(str(kwargs.get("data") or ""))
+            for method, url, kwargs in self.calls
+            if method == "post" and url_part in url
+        ]
 
 
 def _async_noop_session(client: Any) -> Callable[[], Any]:
@@ -239,6 +328,49 @@ def b2c_url(path: str) -> str:
     )
 
 
+def build_choice_login(
+    code_page: str = MFA_PAGE_HTML, code_location: str | None = None
+) -> ScriptedTransport:
+    """Login with the method choice, the code page and the phone skip."""
+    transport = ScriptedTransport()
+    transport.add("get", AUTHORIZE_URL, FakeResponse(text=SIGNIN_PAGE_HTML))
+    # Password, method choice, verification page and phone registration, all
+    # submitted as the same SelfAsserted form.
+    transport.add(
+        "post",
+        SELF_ASSERTED_URL,
+        [
+            FakeResponse(text='{"status":"200"}'),
+            FakeResponse(text='{"status":"200"}'),
+            FakeResponse(text='{"status":"200"}'),
+            FakeResponse(text='{"status":"200"}'),
+        ],
+    )
+    transport.add(
+        "get", COMBINED_CONFIRMED_URL, FakeResponse(text=METHOD_CHOICE_PAGE_HTML)
+    )
+    code_reply = (
+        FakeResponse(text=code_page)
+        if code_location is None
+        else FakeResponse(status=302, headers={"Location": code_location})
+    )
+    transport.add(
+        "get",
+        SELF_ASSERTED_CONFIRMED_URL,
+        [
+            code_reply,
+            FakeResponse(text=ADD_PHONE_PAGE_HTML),
+            FakeResponse(status=302, headers={"Location": CALLBACK_CODE}),
+        ],
+    )
+    if code_location is not None:
+        transport.add("get", "SelfAsserted?tx=", FakeResponse(text=code_page))
+    transport.add("post", SEND_CODE_URL, FakeResponse(text='{"status":"200"}'))
+    transport.add("post", VERIFY_CODE_URL, FakeResponse(text='{"status":"200"}'))
+    transport.add("post", TOKEN_URL, FakeResponse(text=token_body()))
+    return transport
+
+
 # --------------------------------------------------------------------- mfa
 
 
@@ -289,6 +421,104 @@ def test_verification_challenge_from_page() -> None:
     assert challenge.code_field == "VerificationCode"
     assert challenge.email_value == "me@example.com"
     assert challenge.csrf == "mfa-csrf"
+
+
+def test_method_choice_page_is_classified() -> None:
+    """The method choice page is not a code page, even with a code-less form."""
+    page = B2CPage.from_html(METHOD_CHOICE_PAGE_HTML)
+    assert classify_page(page) is MFAStep.METHOD_CHOICE
+    assert page.first_option("mfaMethod") == "email"
+    assert (
+        MFAChallenge.from_page(
+            b2c_url("confirmed?tx=tx-1&p=B2C_1A_PRD_signup_signin"), page
+        )
+        is None
+    )
+
+
+def test_phone_page_is_not_a_code_page() -> None:
+    """``phoneCountryCode`` used to match the code hints: it must not anymore."""
+    page = B2CPage.from_html(ADD_PHONE_PAGE_HTML)
+    assert classify_page(page) is MFAStep.PHONE_REGISTRATION
+    assert page.first_option("phoneCountryCode") == "CA"
+    assert page.field_id(CODE_FIELD_HINTS, exclude=AUXILIARY_FIELD_IDS) is None
+    # The bug the exclusion fixes: the dropdown alone looks like a code input.
+    assert page.field_id(CODE_FIELD_HINTS) == "phoneCountryCode"
+    assert (
+        MFAChallenge.from_page(
+            b2c_url("confirmed?tx=tx-1&p=B2C_1A_PRD_signup_signin"), page
+        )
+        is None
+    )
+
+
+def test_a_real_code_field_wins_over_the_method_field() -> None:
+    """A page carrying both the choice and a code input is a code page."""
+    page = B2CPage.from_html(CHOICE_AND_CODE_PAGE_HTML)
+    assert classify_page(page) is MFAStep.CODE
+    challenge = MFAChallenge.from_page(
+        b2c_url("SelfAsserted?tx=tx-1&p=B2C_1A_PRD_signup_signin"),
+        page,
+        email="me@example.com",
+    )
+    assert challenge is not None
+    assert challenge.code_field == "VerificationCode"
+    assert challenge.email_field == "readOnlyEmail"
+
+
+def test_sms_code_page_is_flagged() -> None:
+    """A text message code page is recognised, and is not answered as e-mail."""
+    page = B2CPage.from_html(SMS_PAGE_HTML)
+    assert classify_page(page) is MFAStep.SMS_CODE
+    assert (
+        MFAChallenge.from_page(
+            b2c_url("confirmed?tx=tx-1&p=B2C_1A_PRD_signup_signin"), page
+        )
+        is None
+    )
+
+
+def test_method_choice_request_payload() -> None:
+    """The choice resubmits the prefills plus the method and the response type."""
+    page = B2CPage.from_html(METHOD_CHOICE_PAGE_HTML)
+    request = method_choice_request(
+        b2c_url("confirmed?tx=tx-1&p=B2C_1A_PRD_signup_signin"), page
+    )
+    assert request.url == b2c_url("SelfAsserted?tx=tx-1&p=B2C_1A_PRD_signup_signin")
+    assert parse_qs(request.data) == {
+        "readOnlyEmail": ["me@example.com"],
+        "strongAuthenticationPhoneNumber": ["+1 514 555 0100"],
+        "mfaMethod": ["email"],
+        "request_type": ["RESPONSE"],
+    }
+    assert request.headers["x-csrf-token"] == "choice-csrf"
+    assert request.headers["content-type"].startswith(
+        "application/x-www-form-urlencoded"
+    )
+
+    sms = method_choice_request(
+        b2c_url("confirmed?tx=tx-1&p=B2C_1A_PRD_signup_signin"),
+        page,
+        MFAMethod.SMS,
+    )
+    assert parse_qs(sms.data)["mfaMethod"] == ["sms"]
+
+
+def test_phone_skip_request_payload() -> None:
+    """The skip posts the country, the placeholder number and the skip action."""
+    page = B2CPage.from_html(ADD_PHONE_PAGE_HTML)
+    request = phone_skip_request(
+        b2c_url("confirmed?tx=tx-1&p=B2C_1A_PRD_signup_signin"), page
+    )
+    assert request.url == b2c_url("SelfAsserted?tx=tx-1&p=B2C_1A_PRD_signup_signin")
+    assert request.data == (
+        "phoneCountryCode=CA&phoneNumberInput=0000000000"
+        "&smsSendAction=skip&request_type=RESPONSE"
+    )
+    assert request.headers["x-csrf-token"] == "phone-csrf"
+    assert request.headers["content-type"].startswith(
+        "application/x-www-form-urlencoded"
+    )
 
 
 def test_display_control_requests_match() -> None:
