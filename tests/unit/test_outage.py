@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import pytest
 
+from hydroqc.contract.common import ContractFallBack
 from hydroqc.contract.outage import Outage
 from hydroqc.types import OutageCause, OutageCode, OutageStatus
 
@@ -144,3 +145,32 @@ def test_default_code_and_emergency_level() -> None:
 
     assert outage.code == OutageCode.inconnu
     assert outage.emergency_level is None
+
+
+def test_next_outage_skips_cancelled_and_past(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return the first outage that is neither cancelled, finished nor past."""
+    monkeypatch.setattr(
+        "hydroqc.contract.common.now",
+        lambda: datetime.datetime.fromisoformat("2026-11-13T12:00:00+00:00"),
+    )
+    contract = ContractFallBack(
+        "a", "c", account_id="b", contract_id="d", hydro_client=None  # type: ignore[arg-type]
+    )
+    contract._outages_data = {"interruptions": []}  # type: ignore[typeddict-item]
+    contract._outages = []
+    assert contract.next_outage is None
+
+    planned = make_outage(
+        dateDebut="2026-11-17T12:30:00+00:00",
+        dateFin="2026-11-17T14:30:00+00:00",
+        etat="P",
+    )
+    contract._outages = [
+        make_outage(),
+        make_outage(dateFin="2026-11-14T00:00:00+00:00", etat="A"),
+        make_outage(dateFin="2026-11-14T00:00:00+00:00", etat="T"),
+        planned,
+    ]
+    assert contract.next_outage is planned

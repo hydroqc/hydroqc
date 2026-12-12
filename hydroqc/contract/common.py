@@ -18,9 +18,10 @@ from hydroqc.types import (
     ConsumpMonthlyTyping,
     ContractTyping,
     OutageListTyping,
+    OutageStatus,
     PeriodDataTyping,
 )
-from hydroqc.utils import EST_TIMEZONE
+from hydroqc.utils import EST_TIMEZONE, now
 
 T = TypeVar("T")
 P = ParamSpec("P")
@@ -251,9 +252,13 @@ class Contract(ABC):
     @property
     @check_outages_data_present
     def next_outage(self) -> Outage | None:
-        """Get next or first contract outage."""
-        if self._outages:
-            return self.outages[0]
+        """Get the next upcoming or ongoing contract outage."""
+        for outage in self._outages:
+            if outage.status in (OutageStatus.annule, OutageStatus.termine):
+                continue
+            if outage.end_date is not None and outage.end_date < now():
+                continue
+            return outage
         return None
 
     # Consumption methods
