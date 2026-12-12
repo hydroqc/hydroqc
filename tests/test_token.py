@@ -54,7 +54,7 @@ def test_token_data_with_base64url_chars() -> None:
     assert dict(token_data) == payload
 
 
-def test_standard_alphabet_fails_on_same_payload() -> None:
+def test_standard_alphabet_fails_same_payload() -> None:
     """Document why the standard base64 alphabet cannot be used."""
     segment = _make_id_token(_payload_with_urlsafe_chars()).split(".")[1]
     segment += "=" * ((4 - len(segment) % 4) % 4)
