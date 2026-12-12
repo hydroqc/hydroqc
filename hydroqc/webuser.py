@@ -12,6 +12,7 @@ from hydroqc.consts import LoginStatus
 from hydroqc.customer import Customer
 from hydroqc.error import HydroQcError
 from hydroqc.hydro_api.client import HydroClient
+from hydroqc.hydro_api.consts import AUTH_CLIENT_WEB
 from hydroqc.logger import get_logger
 
 
@@ -35,8 +36,13 @@ class WebUser:
         cookie_jar: aiohttp.CookieJar | None = None,
         refresh_token: str = "",
         refresh_token_expiry: datetime | None = None,
+        auth_client: str = AUTH_CLIENT_WEB,
     ):
-        """Create a new Hydroquebec webuser."""
+        """Create a new Hydroquebec webuser.
+
+        ``auth_client`` selects the B2C client, ``"web"`` (default) or
+        ``"mobile"``, see :class:`HydroClient`.
+        """
         self._hydro_client = HydroClient(
             username,
             password,
@@ -47,6 +53,7 @@ class WebUser:
             cookie_jar=cookie_jar,
             refresh_token=refresh_token,
             refresh_token_expiry=refresh_token_expiry,
+            auth_client=auth_client,
         )
         self._username: str = username
         self._log_level: str | None = log_level
@@ -57,6 +64,10 @@ class WebUser:
     async def check_hq_portal_status(self) -> bool:
         """Check if the Hydro Quebec website/portal is available."""
         return await self._hydro_client.check_portal_status()
+
+    async def get_hq_portal_unavailability(self) -> dict[str, str] | None:
+        """Return the planned Hydro Quebec unavailability in effect, if any."""
+        return await self._hydro_client.get_portal_unavailability()
 
     async def login(self, *, send_mfa_code: bool = True) -> LoginStatus:
         """Login to Hydroquebec website.

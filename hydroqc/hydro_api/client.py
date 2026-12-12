@@ -9,7 +9,7 @@ import os
 import platform
 import socket
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import date, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from io import StringIO
@@ -28,15 +28,13 @@ from hydroqc.error import (
     HydroQcMFAInvalidCodeError,
     HydroQcMFARequiredError,
 )
+from hydroqc.hydro_api.b2c_steps import advance_login
 from hydroqc.hydro_api.cache import CCached
 from hydroqc.hydro_api.consts import (
     ANNUAL_DATA_URL,
-    AUTH_CALLBACK_URL,
-    AUTH_URL,
-    AUTHORIZE_URL,
+    AUTH_CLIENT_WEB,
+    AUTH_CLIENTS,
     AZB2C_CLIENT_ID_WEB,
-    AZB2C_POLICY,
-    AZB2C_SCOPE_WEB,
     AZB2C_TIMEOUT_SKEW_SECS,
     CONSO_CSV_URL,
     CONSO_OVERVIEW_CSV_URL,
@@ -56,16 +54,17 @@ from hydroqc.hydro_api.consts import (
     OPEN_DATA_PEAK_URL,
     OUTAGES,
     PERIOD_DATA_URL,
+    PORTAL_UNAVAILABILITY_DATE_FORMAT,
+    PORTAL_UNAVAILABILITY_SERVICES,
+    PORTAL_UNAVAILABILITY_URL,
     PORTRAIT_URL,
     RELATION_URL,
     REQUESTS_TIMEOUT,
     SESSION_URL,
-    TOKEN_URL,
 )
 from hydroqc.hydro_api.mfa import (
     B2CPage,
     MFAChallenge,
-    MFAKind,
     call_succeeded,
     clear_cookies_for_host,
     clear_transaction_cookies,
@@ -102,6 +101,8 @@ from hydroqc.types import (
 )
 from hydroqc.utils import EST_TIMEZONE
 
+ResponseCaptureCallback = Callable[[str, str, aiohttp.ClientResponse, bytes], None]
+
 # Host serving the Azure AD B2C pages. Its cookies hold the login transaction
 # and the single sign-on state: they are the ones worth persisting to skip a
 # later e-mail verification code.
@@ -112,6 +113,7 @@ class HydroClient:
     """HydroQc HTTP Client."""
 
     _cookie_jar: aiohttp.CookieJar | None
+    response_capture_callback: ResponseCaptureCallback | None
 
     def __init__(
         self,
@@ -128,6 +130,8 @@ class HydroClient:
         cookie_jar: aiohttp.CookieJar | None = None,
         refresh_token: str = "",
         refresh_token_expiry: datetime | None = None,
+        auth_client: str = AUTH_CLIENT_WEB,
+        response_capture_callback: ResponseCaptureCallback | None = None,
     ):
         """Initialize the client object.
 
@@ -153,8 +157,19 @@ class HydroClient:
                 needed. Defaults to "".
             refresh_token_expiry: Expiry of ``refresh_token``. Defaults to None,
                 which marks the session as already expired.
+            auth_client: B2C client to log in with, ``"web"`` (the Espace
+                client) or ``"mobile"`` (the Android app, whose refresh token
+                lasts 90 days). Defaults to ``"web"``.
+            response_capture_callback: Optional callback invoked with each HTTP
+                response and its raw body after the request completes.
+
+        Raises:
+            ValueError: ``auth_client`` is not a known client.
 
         """
+        if auth_client not in AUTH_CLIENTS:
+            raise ValueError(f"Unknown auth_client: {auth_client!r}")
+        self._auth = AUTH_CLIENTS[auth_client]
         self.username: str = username
         self.password: str = password
         self._timeout: int = timeout
@@ -163,11 +178,13 @@ class HydroClient:
         self.enable_cache: bool = enable_cache
         self._family: socket.AddressFamily = family  # pylint: disable=no-member
         self._cookie_jar = cookie_jar
+        self.response_capture_callback = response_capture_callback
 
         # Azure AD B2C login state
         self._code_verifier: str = ""
         self._mfa_challenge: MFAChallenge | None = None
         self._send_mfa_code: bool = True
+        self._login_steps: int = 0
         self._pending_cookies: list[dict[str, Any]] = []
 
         # OAuth handling variables
@@ -201,6 +218,7 @@ class HydroClient:
         self.refresh_token_expiry = datetime.now()
         self.web_session_expiry = datetime.now()
         self._mfa_challenge = None
+        self._login_steps = 0
         # self._cookie_jar = aiohttp.CookieJar()
         self._selected_customer = ""
         self._selected_contract = ""
@@ -293,6 +311,10 @@ class HydroClient:
             headers=headers,
         )
 
+        if self.response_capture_callback is not None:
+            response_body = await raw_res.read()
+            self.response_capture_callback(url, method, raw_res, response_body)
+
         # Result Diagnostic
         if self._diag_folder is not None:
             cleaned_url = url.replace("/", "_").replace(":", "").split("#", 1)[0]
@@ -355,7 +377,9 @@ class HydroClient:
         raw_token_data = self._id_token.split(".")[1]
         # In some cases padding get lost, adding it to avoid issues with base64 decode
         raw_token_data += "=" * ((4 - len(raw_token_data) % 4) % 4)
-        token_data: IDTokenTyping = self._load_json(base64.b64decode(raw_token_data))
+        token_data: IDTokenTyping = self._load_json(
+            base64.urlsafe_b64decode(raw_token_data)
+        )
         return token_data
 
     async def _get_httpsession(self) -> None:
@@ -400,8 +424,77 @@ class HydroClient:
             await self._session.close()
             self._session = None
 
+    async def get_portal_unavailability(self) -> dict[str, str] | None:
+        """Return the planned unavailability window in effect, if any.
+
+        Reads the feed the Espace client uses to show its maintenance page. The
+        result holds ``service``, ``from``, ``to`` (Hydro-Quebec local time) and
+        the ``messages_fr``/``messages_en`` HTML. ``None`` when no window covers
+        the current time or when the feed cannot be read.
+        """
+        await self._get_httpsession()
+        try:
+            # Same cache buster as the Espace client, so an early end shows up.
+            params = {"date": str(int(datetime.now().timestamp() * 1000))}
+            response = await self.http_request(
+                PORTAL_UNAVAILABILITY_URL, "get", params=params, status=None
+            )
+            if response.status != 200:
+                self._logger.debug(
+                    "Unavailability feed answered HTTP %s", response.status
+                )
+                return None
+            feed = await response.json(content_type=None)
+        except (HydroQcError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            self._logger.debug("Could not read the unavailability feed", exc_info=True)
+            return None
+        if not isinstance(feed, dict):
+            return None
+
+        now = datetime.now(EST_TIMEZONE)
+        for service in PORTAL_UNAVAILABILITY_SERVICES:
+            windows = feed.get(service)
+            if not isinstance(windows, list):
+                continue
+            for window in windows:
+                try:
+                    start = EST_TIMEZONE.localize(
+                        datetime.strptime(
+                            window["from"], PORTAL_UNAVAILABILITY_DATE_FORMAT
+                        )
+                    )
+                    end = EST_TIMEZONE.localize(
+                        datetime.strptime(
+                            window["to"], PORTAL_UNAVAILABILITY_DATE_FORMAT
+                        )
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if start <= now < end:
+                    return {
+                        "service": service,
+                        "from": window["from"],
+                        "to": window["to"],
+                        "messages_fr": str(window.get("messages_fr", "")),
+                        "messages_en": str(window.get("messages_en", "")),
+                    }
+        return None
+
     async def check_portal_status(self) -> bool:
-        """Check if Hydro Quebec portal is UP."""
+        """Check if Hydro Quebec portal is UP.
+
+        The portal page keeps answering 200 during a planned maintenance, so the
+        unavailability feed is checked first.
+        """
+        if (unavailability := await self.get_portal_unavailability()) is not None:
+            self._logger.info(
+                "Hydro Quebec announces a maintenance of %s from %s to %s",
+                unavailability["service"],
+                unavailability["from"],
+                unavailability["to"],
+            )
+            return False
+
         # Get http session
         await self._get_httpsession()
         self._logger.info("Checking if the Hydro Quebec portal is UP")
@@ -482,10 +575,10 @@ class HydroClient:
             "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         }
         params = {
-            "redirect_uri": AUTH_CALLBACK_URL,
-            "client_id": AZB2C_CLIENT_ID_WEB,
+            "redirect_uri": self._auth.redirect_uri,
+            "client_id": self._auth.client_id,
             "response_type": "code",
-            "scope": AZB2C_SCOPE_WEB,
+            "scope": self._auth.scope,
             "prompt": prompt,
             "ui_locales": "fr",
             "code_challenge": code_challenge,
@@ -496,7 +589,11 @@ class HydroClient:
         # Allow redirects for the initial authorize call
         # (Azure B2C sometimes issues a 302 before the final HTML)
         res = await self.http_request(
-            AUTHORIZE_URL, "get", headers=headers, params=params, allow_redirects=True
+            self._auth.authorize_url,
+            "get",
+            headers=headers,
+            params=params,
+            allow_redirects=True,
         )
         if res.status != 200:
             self._logger.error(
@@ -514,7 +611,7 @@ class HydroClient:
         ``signInName`` and ``password``, the ``x-csrf-token`` header set to the
         value extracted from the sign-in page and the session cookies.
         """
-        url = AUTH_URL + "?tx=" + transid + "&p=" + AZB2C_POLICY
+        url = self._auth.auth_url + "?tx=" + transid + "&p=" + self._auth.policy
         headers = {
             "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
             "accept": "application/json, text/javascript, */*; q=0.01",
@@ -533,138 +630,7 @@ class HydroClient:
             self._logger.error("Login error - %s", res_json.get("message", "unknown"))
             return LoginStatus.FAILED
 
-        return await self._advance_login(csrf_token, transid)
-
-    async def _advance_login(
-        self,
-        csrf_token: str,
-        transid: str,
-        *,
-        api: str = "CombinedSigninAndSignup",
-        page: B2CPage | None = None,
-    ) -> LoginStatus:
-        """Ask Azure AD B2C for the next step of the login flow.
-
-        GET https://connexion.solutions.hydroquebec.com/<tenant>/
-        B2C_1A_PRD_signup_signin/api/<api>/confirmed
-        ?rememberMe=false&csrf_token=<csrf>&tx=<transId>&p=<policy>
-
-        A single factor login answers ``302`` with the ``code`` attribute of the
-        callback in the ``Location`` header. A policy asking for a second factor
-        answers ``302`` to its verification page (or ``200`` with that page),
-        which is reported as :attr:`LoginStatus.MFA_REQUIRED`. ``api`` is
-        ``SelfAsserted`` when the call follows the verification page.
-        """
-        url = (
-            AUTH_URL.rsplit("/", 1)[0]
-            + "/api/"
-            + api
-            + "/confirmed?csrf_token="
-            + csrf_token
-            + "&tx="
-            + transid
-            + "&p="
-            + AZB2C_POLICY
-        )
-        if api == "CombinedSigninAndSignup":
-            url += "&rememberMe=false"
-        headers = {
-            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        }
-
-        # The status is not enforced here: depending on its configuration the
-        # policy answers a redirect to the callback, a redirect to a
-        # verification page, or the verification page itself.
-        res = await self.http_request(url, "get", headers=headers, status=None)
-
-        if res.status in {301, 302, 303, 307, 308}:
-            location = res.headers.get("Location", "")
-            if code := extract_auth_code(location):
-                # Extract the code attribute from the location header, which
-                # has the following format:
-                # msauth.com.hydroquebec.infos-pannes://
-                # auth/?state=%257B...&code=(code value)
-                return await self._exchange_code_for_token(code)
-
-            if (challenge := MFAChallenge.from_redirect(location)) is None:
-                self._logger.error(
-                    "Login error: unexpected redirect after the password step "
-                    "(%s). The login flow of Hydro-Quebec may have changed.",
-                    location,
-                )
-                return LoginStatus.FAILED
-            return await self._open_mfa_challenge(challenge)
-
-        page = page or B2CPage.from_html(await res.text())
-        if (
-            challenge := MFAChallenge.from_page(str(res.url), page, email=self.username)
-        ) is None:
-            self._logger.error(
-                "Login error: unexpected answer after the password step (HTTP "
-                "%s), neither an authorization code nor a verification form was "
-                "found. The login flow of Hydro-Quebec may have changed.",
-                res.status,
-            )
-            return LoginStatus.FAILED
-        return await self._open_mfa_challenge(challenge, page)
-
-    async def _open_mfa_challenge(
-        self, challenge: MFAChallenge, page: B2CPage | None = None
-    ) -> LoginStatus:
-        """Record the verification step and ask for a one-time code."""
-        challenge.email = challenge.email or self.username
-
-        # A redirect only carries the URL of the verification page: load it to
-        # get its csrf token, transaction id, display control and exact input
-        # names. When the caller already holds the page (the policy answered it
-        # directly), there is nothing to fetch.
-        if page is not None:
-            if page.settings or page.fields:
-                challenge = challenge.with_page(page)
-        elif challenge.page_url.startswith("http"):
-            try:
-                res = await self.http_request(
-                    challenge.page_url,
-                    "get",
-                    headers={
-                        "accept": (
-                            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                        )
-                    },
-                    status=None,
-                    allow_redirects=True,
-                )
-            except HydroQcHTTPError:
-                self._logger.debug(
-                    "Could not load the verification page %s",
-                    challenge.page_url,
-                    exc_info=True,
-                )
-            else:
-                page = B2CPage.from_html(await res.text())
-                if page.settings or page.fields:
-                    challenge = challenge.with_page(page, str(res.url))
-
-        if challenge.kind is MFAKind.UNKNOWN and (page is None or not page.fields):
-            # An unexpected step that does not even look like a form: report a
-            # failure instead of asking the user for a code that was never sent.
-            self._logger.error(
-                "Login error: unexpected step after the password step (%s). "
-                "The login flow of Hydro-Quebec may have changed.",
-                challenge.page_url,
-            )
-            return LoginStatus.FAILED
-
-        self._mfa_challenge = challenge
-        self._logger.warning(
-            "Login requires an e-mail verification code for %s (%s). The login "
-            "is not complete until the code is submitted.",
-            self.username,
-            challenge.description,
-        )
-        if self._send_mfa_code:
-            await self.request_mfa_code()
-        return LoginStatus.MFA_REQUIRED
+        return await advance_login(self, csrf_token, transid)
 
     async def request_mfa_code(self) -> bool:
         """Ask Hydro-Quebec to e-mail a one-time code.
@@ -815,8 +781,11 @@ class HydroClient:
                     payload_message(payload) or res.status,
                 )
 
-        status = await self._advance_login(
-            challenge.csrf, challenge.trans_id, api=challenge.api or "SelfAsserted"
+        status = await advance_login(
+            self,
+            challenge.csrf,
+            challenge.trans_id,
+            api=challenge.api or "SelfAsserted",
         )
         if status is LoginStatus.SUCCESS:
             self._mfa_challenge = None
@@ -846,10 +815,10 @@ class HydroClient:
             "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         }
         params = {
-            "redirect_uri": AUTH_CALLBACK_URL,
-            "client_id": AZB2C_CLIENT_ID_WEB,
+            "redirect_uri": self._auth.redirect_uri,
+            "client_id": self._auth.client_id,
             "response_type": "code",
-            "scope": AZB2C_SCOPE_WEB,
+            "scope": self._auth.scope,
             "prompt": "none",
             "ui_locales": "fr",
             "code_challenge": code_challenge,
@@ -857,7 +826,7 @@ class HydroClient:
             "mobile": "false",
         }
         res = await self.http_request(
-            AUTHORIZE_URL,
+            self._auth.authorize_url,
             "get",
             headers=headers,
             params=params,
@@ -878,13 +847,15 @@ class HydroClient:
         headers = {"content-type": "application/x-www-form-urlencoded", "accept": "*/*"}
         data = {
             "grant_type": "authorization_code",
-            "client_id": AZB2C_CLIENT_ID_WEB,
-            "redirect_uri": AUTH_CALLBACK_URL,
+            "client_id": self._auth.client_id,
+            "redirect_uri": self._auth.redirect_uri,
             "code": code,
             "code_verifier": self._code_verifier,
         }
 
-        res = await self.http_request(TOKEN_URL, "post", headers=headers, data=data)
+        res = await self.http_request(
+            self._auth.token_url, "post", headers=headers, data=data
+        )
         payload = await self._json_or_empty(res)
         if not payload.get("access_token"):
             self._logger.error(
@@ -934,6 +905,7 @@ class HydroClient:
         sign-on cookie is still valid.
         """
         return {
+            "client_id": self._auth.client_id,
             "refresh_token": self.refresh_token,
             "refresh_token_expiry": self.refresh_token_expiry.isoformat(),
             "access_token": self.access_token,
@@ -946,7 +918,23 @@ class HydroClient:
         }
 
     def import_session_state(self, state: Mapping[str, Any]) -> None:
-        """Restore a session produced by :meth:`export_session_state`."""
+        """Restore a session produced by :meth:`export_session_state`.
+
+        The tokens are restored only when the state records the current client
+        id. A state with no ``client_id`` predates this field and comes from
+        the web client. Tokens of another client cannot be refreshed here, so
+        they are dropped and the caller gets a plain interactive login. The
+        login host cookies are restored either way, as they belong to the host
+        and not to one client.
+        """
+        if state.get("client_id", AZB2C_CLIENT_ID_WEB) != self._auth.client_id:
+            self._logger.info(
+                "Ignoring the tokens of a stored session issued for another "
+                "B2C client (an interactive login is required)"
+            )
+            self._restore_session_cookies(state)
+            return
+
         refresh_token = state.get("refresh_token")
         if isinstance(refresh_token, str):
             self.refresh_token = refresh_token
@@ -963,6 +951,10 @@ class HydroClient:
         if isinstance(access_expiry, str):
             self.access_token_expiry = self._parse_datetime(access_expiry)
 
+        self._restore_session_cookies(state)
+
+    def _restore_session_cookies(self, state: Mapping[str, Any]) -> None:
+        """Restore the login host cookies of a stored session."""
         cookies = state.get("cookies")
         if isinstance(cookies, list):
             if self._cookie_jar is None:
@@ -989,15 +981,15 @@ class HydroClient:
         """Refresh current session."""
         self._logger.debug("Refreshing access token")
 
-        url = TOKEN_URL
+        url = self._auth.token_url
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json, text/plain, */*",
         }
         data = {
             "grant_type": "refresh_token",
-            "scope": AZB2C_SCOPE_WEB,
-            "client_id": AZB2C_CLIENT_ID_WEB,
+            "scope": self._auth.scope,
+            "client_id": self._auth.client_id,
             "refresh_token": self.refresh_token,
         }
 
@@ -1028,7 +1020,7 @@ class HydroClient:
             # new e-mail verification code.
             if await self.try_silent_login() is LoginStatus.SUCCESS:
                 return self.access_token
-            status = await self.login()
+            status = await self.login(send_mfa_code=False)
             if status is LoginStatus.MFA_REQUIRED:
                 raise HydroQcMFARequiredError(
                     "Hydro-Quebec now asks for an e-mail verification code: an "
@@ -1113,7 +1105,9 @@ class HydroClient:
             "Content-Type": "application/json",
             "Authorization": "Bearer " + await self._get_access_token(),
         }
-        res = await self.http_request(RELATION_URL, "get", headers=headers)
+        res = await self.http_request(
+            self._auth.api_url(RELATION_URL), "get", headers=headers
+        )
         # TODO http errors
         data: list[AccountTyping] = await res.json()
         return data
@@ -1127,7 +1121,7 @@ class HydroClient:
         headers = await self._get_customer_http_headers(applicant_id, customer_id)
         params = {"withCredentials": "true"}
         api_call_response = await self.http_request(
-            CUSTOMER_INFO_URL,
+            self._auth.api_url(CUSTOMER_INFO_URL),
             "get",
             headers=headers,
             params=params,
@@ -1173,7 +1167,9 @@ class HydroClient:
     ) -> AccountContractSummaryTyping:
         """Get all  account_contract linked to a customer."""
         headers = await self._get_customer_http_headers(applicant_id, customer_id)
-        res = await self.http_request(CONTRACT_SUMMARY_URL, "get", headers=headers)
+        res = await self.http_request(
+            self._auth.api_url(CONTRACT_SUMMARY_URL), "get", headers=headers
+        )
         data: AccountContractSummaryTyping = await res.json()
         return data
 
@@ -1201,7 +1197,10 @@ class HydroClient:
         }
         post_data_str = json_dumps(post_data)
         res = await self.http_request(
-            CONTRACT_LIST_URL, "post", headers=headers, data=post_data_str
+            self._auth.api_url(CONTRACT_LIST_URL),
+            "post",
+            headers=headers,
+            data=post_data_str,
         )
         data: ListContractsTyping = await res.json()
         # We ask only one contract, so we should have only one
@@ -1221,7 +1220,7 @@ class HydroClient:
         headers = await self._get_customer_http_headers(applicant_id, customer_id)
         params = {"noContrat": contract_id}
         api_call_response = await self.http_request(
-            GET_CPC_API_URL,
+            self._auth.api_url(GET_CPC_API_URL),
             "get",
             headers=headers,
             params=params,
@@ -1396,7 +1395,7 @@ class HydroClient:
         headers = await self._get_customer_http_headers(applicant_id, customer_id)
         params = {"noContrat": contract_id}
         api_call_response = await self.http_request(
-            FLEXD_DATA_URL, "get", params=params, headers=headers
+            self._auth.api_url(FLEXD_DATA_URL), "get", params=params, headers=headers
         )
         # We can not use res.json() because the response header are not application/json
         data: DPCDataTyping = self._load_json(await api_call_response.text())
