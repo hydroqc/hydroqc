@@ -294,7 +294,7 @@ class HydroClient:
                     indent=2,
                 )
 
-        self._logger.debug("HTTP query %s to %s", url, method)
+        self._logger.debug("HTTP query %s to %s", url.split("?")[0], method)
 
         url_url = yarl.URL(url, encoded=url_encoded)
         # Since aiohttp 3.13 redirect handling for some endpoints (notably Azure B2C flows)

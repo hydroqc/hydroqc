@@ -52,10 +52,11 @@ async def test_http_error_logs_its_status(
 ) -> None:
     """The error line names the status and has no exception info."""
     client = build_client(FakeResponse(500, '{"message": "maintenance"}'))
+    sensitive_query = "csrf=secret-token"
 
     with caplog.at_level(logging.DEBUG, logger="hydroqc.httpclient"):
         with pytest.raises(HydroQcHTTPError) as err:
-            await client.http_request(URL, "get")
+            await client.http_request(f"{URL}?{sensitive_query}", "get")
 
     assert err.value.status_code == 500
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
@@ -63,5 +64,6 @@ async def test_http_error_logs_its_status(
     assert "500" in errors[0].getMessage()
     assert errors[0].exc_info is None or errors[0].exc_info == (None, None, None)
     assert "NoneType" not in caplog.text
+    assert sensitive_query not in caplog.text
     # The body stays available at debug level for diagnosis.
     assert '{"message": "maintenance"}' in caplog.text
