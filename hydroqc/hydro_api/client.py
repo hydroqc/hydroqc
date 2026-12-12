@@ -294,7 +294,7 @@ class HydroClient:
                     indent=2,
                 )
 
-        self._logger.debug("HTTP query %s to %s", url, method)
+        self._logger.debug("HTTP query %s to %s", url.split("?")[0], method)
 
         url_url = yarl.URL(url, encoded=url_encoded)
         # Since aiohttp 3.13 redirect handling for some endpoints (notably Azure B2C flows)
@@ -335,7 +335,7 @@ class HydroClient:
             self._diag_id += 1
 
         if status is not None and raw_res.status != status:
-            self._logger.exception("Exception in http_request")
+            self._logger.error("HTTP %s from %s", raw_res.status, url.split("?")[0])
             data = await raw_res.text()
             self._logger.debug(data)
             raise HydroQcHTTPError(
